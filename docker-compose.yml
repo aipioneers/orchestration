@@ -1,0 +1,143 @@
+version: '3.8'
+
+services:
+  # PostgreSQL Database with pgvector
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: orchestration-db
+    environment:
+      POSTGRES_USER: orchestration
+      POSTGRES_PASSWORD: orchestration_dev
+      POSTGRES_DB: orchestration
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U orchestration"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Redis for caching and Celery queue
+  redis:
+    image: redis:7-alpine
+    container_name: orchestration-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Keycloak for authentication (dev mode)
+  keycloak:
+    image: quay.io/keycloak/keycloak:24.0
+    container_name: orchestration-keycloak
+    environment:
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: admin
+      KC_PROXY: edge
+    ports:
+      - "8080:8080"
+    command: -Dquarkus.http.host=0.0.0.0 -Djava.util.logging.manager=org.jboss.logmanager.LogManager start-dev --import-realm
+    volumes:
+      - keycloak_data:/opt/keycloak/data
+      - ./infrastructure/keycloak/realm-export.json:/opt/keycloak/data/import/realm-export.json:ro
+
+  # API Service
+  api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    container_name: orchestration-api
+    ports:
+      - "8000:8000"
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://orchestration:orchestration_dev@db:5432/orchestration
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://redis:6379/1
+      - SECRET_KEY=dev-secret-key-change-in-production
+      - KEYCLOAK_URL=http://keycloak:8080
+      - KEYCLOAK_REALM=orchestration
+      - KEYCLOAK_CLIENT_ID=orchestration-api
+    volumes:
+      - ./api:/app
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      keycloak:
+        condition: service_started
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+  # Web Service
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    container_name: orchestration-web
+    ports:
+      - "3000:3000"
+    environment:
+      - NEXT_PUBLIC_API_URL=http://localhost:8000
+      - NEXT_PUBLIC_KEYCLOAK_URL=http://localhost:8080
+      - NEXT_PUBLIC_KEYCLOAK_REALM=orchestration
+      - NEXT_PUBLIC_KEYCLOAK_CLIENT_ID=orchestration-web
+    volumes:
+      - ./web:/app
+      - /app/node_modules
+    depends_on:
+      - api
+    command: npm run dev
+
+  # Celery Worker
+  worker:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    container_name: orchestration-worker
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://orchestration:orchestration_dev@db:5432/orchestration
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://redis:6379/1
+    volumes:
+      - ./api:/app
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: celery -A app.workers.celery_app worker --loglevel=info
+
+  # Celery Beat (scheduled tasks)
+  beat:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    container_name: orchestration-beat
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://orchestration:orchestration_dev@db:5432/orchestration
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/1
+    volumes:
+      - ./api:/app
+    depends_on:
+      - redis
+    command: celery -A app.workers.celery_app beat --loglevel=info
+
+volumes:
+  postgres_data:
+  redis_data:
+  keycloak_data:
+
+networks:
+  default:
+    name: orchestration-network
